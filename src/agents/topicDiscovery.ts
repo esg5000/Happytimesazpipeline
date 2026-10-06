@@ -558,6 +558,10 @@ export type Stage0Usage = {
   errorSample: string[];
   brightData: Stage0ProviderUsage;
   serpApi: Stage0ProviderUsage;
+  /** Bright Data responses that were Google CAPTCHA rejections (each attempt, including retries). Unbilled by Bright Data; log-only, not persisted to syncRun. */
+  brightDataCaptchas: number;
+  /** Queries whose CAPTCHA was cleared by the single delayed Bright Data retry (so no SerpAPI fallback was needed). */
+  brightDataCaptchaRetrySuccesses: number;
 };
 
 const STAGE0_ERROR_SAMPLE_MAX = 5;
@@ -839,6 +843,25 @@ async function flattenBrightDataNewsResults(
   return { items: out, unresolvedLinkCount };
 }
 
+/**
+ * Google intermittently serves Bright Data's shared SERP pool a CAPTCHA
+ * ("/sorry" redirect), which Bright Data rejects. It arrives as an outer
+ * HTTP 200 whose envelope carries `status_code: 502`, an empty `body`, and
+ * `headers['x-brd-error-code'] === 'captcha'` (confirmed via a raw-response
+ * probe, 2026-10-06 — 8/24 calls). Before this was detected it surfaced as a
+ * misleading `JSON.parse` "Unexpected end of JSON input" on the empty body.
+ * Bright Data documents these as unbilled and recommends waiting at least
+ * 15s before retrying; in the probe every retried query succeeded.
+ */
+class BrightDataCaptchaError extends Error {
+  constructor(query: string) {
+    super(`Bright Data CAPTCHA for "${query}" (x-brd-error-code=captcha)`);
+    this.name = 'BrightDataCaptchaError';
+  }
+}
+
+const BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS = 15_000;
+
 async function fetchBrightDataNewsForQuery(
   q: Stage0Query,
   usage: Stage0Usage
@@ -851,7 +874,11 @@ async function fetchBrightDataNewsForQuery(
   usage.brightData.calls += 1;
   console.log(`[topic-discovery] Stage 0: calling Bright Data for "${q.query}" (class=${q.queryClass})`);
 
-  const { data, status } = await axios.post<{ body?: unknown }>(
+  const { data, status } = await axios.post<{
+    body?: unknown;
+    status_code?: number;
+    headers?: Record<string, string>;
+  }>(
     BRIGHTDATA_REQUEST_URL,
     {
       zone: config.brightData.zone,
@@ -870,6 +897,16 @@ async function fetchBrightDataNewsForQuery(
 
   if (status !== 200) {
     throw new Error(`Bright Data HTTP ${status}`);
+  }
+
+  // The outer 200 only means Bright Data answered — the target's own result is
+  // in the envelope's status_code / headers, so check those before parsing.
+  if (data.headers?.['x-brd-error-code'] === 'captcha') {
+    throw new BrightDataCaptchaError(q.query);
+  }
+  if (typeof data.status_code === 'number' && data.status_code !== 200) {
+    const brdError = data.headers?.['x-brd-error'];
+    throw new Error(`Bright Data inner status ${data.status_code}${brdError ? `: ${brdError}` : ''}`);
   }
 
   // Bright Data double-wraps the response: the outer envelope's `body` field
@@ -910,7 +947,28 @@ async function fetchStage0NewsForQuery(
 ): Promise<RawNewsItem[]> {
   const t0 = Date.now();
   try {
-    const items = await fetchBrightDataNewsForQuery(q, usage);
+    let items: RawNewsItem[];
+    try {
+      items = await fetchBrightDataNewsForQuery(q, usage);
+    } catch (e) {
+      if (!(e instanceof BrightDataCaptchaError)) throw e;
+      usage.brightDataCaptchas += 1;
+      console.warn(
+        `[topic-discovery] Bright Data CAPTCHA for "${q.query}" — retrying in ${BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS / 1000}s`
+      );
+      await new Promise((resolve) => setTimeout(resolve, BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS));
+      try {
+        items = await fetchBrightDataNewsForQuery(q, usage);
+      } catch (retryErr) {
+        if (retryErr instanceof BrightDataCaptchaError) usage.brightDataCaptchas += 1;
+        console.warn(
+          `[topic-discovery] Bright Data CAPTCHA retry failed for "${q.query}": ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+        );
+        throw retryErr;
+      }
+      usage.brightDataCaptchaRetrySuccesses += 1;
+      console.log(`[topic-discovery] Bright Data CAPTCHA retry succeeded for "${q.query}" (${items.length} result(s))`);
+    }
     const elapsed = Date.now() - t0;
     if (items.length > 0) {
       usage.brightData.served += 1;
@@ -1635,6 +1693,8 @@ export async function runStage0Discovery(): Promise<{
     errorSample: [],
     brightData: { calls: 0, errors: 0, served: 0 },
     serpApi: { calls: 0, errors: 0, served: 0 },
+    brightDataCaptchas: 0,
+    brightDataCaptchaRetrySuccesses: 0,
   };
   const rawAll: RawNewsItem[] = [];
 
@@ -1709,6 +1769,7 @@ export async function runStage0Discovery(): Promise<{
   console.log(
     `[topic-discovery] Stage 0 done: ${STAGE0_QUERIES.length} queries, ${usage.apiCalls} total provider calls ` +
       `(Bright Data: ${usage.brightData.calls} calls/${usage.brightData.served} served/${usage.brightData.errors} errors, ` +
+      `${usage.brightDataCaptchas} CAPTCHA response(s)/${usage.brightDataCaptchaRetrySuccesses} cleared on retry, ` +
       `SerpAPI fallback: ${usage.serpApi.calls} calls/${usage.serpApi.served} served/${usage.serpApi.errors} errors), ` +
       `${usage.errors} unrecoverable query error(s) (both providers failed), ` +
       `${rawAll.length} raw → ${lowValueStubExcludedCount} stub-excluded → ${all.length} eligible → ${exactDeduped.length} exact-deduped → ${nearDeduped.length} near-deduped (${nearDuplicateMerges.length} merged) → ${capped.length} capped (max ${STAGE1_CANDIDATE_CAP}, reserved-cannabis=${reservedCannabisItems.length}, reserved-lifestyle=${reservedLifestyleItems.length}, reserved-sports=${reservedSportsItems.length}, reserved-health-wellness=${reservedHealthWellnessItems.length}, general=${generalCapped.length})`
