@@ -1527,6 +1527,46 @@ function nearDedupeStage0Pool(
   return { deduped, merges };
 }
 
+/** Max age (days) for a dated Stage 0 candidate. Older items are dropped before dedupe/cap so they can't fill reserved-section slots. Override with STAGE0_MAX_AGE_DAYS. */
+const STAGE0_MAX_AGE_DAYS = Number(process.env.STAGE0_MAX_AGE_DAYS) > 0 ? Number(process.env.STAGE0_MAX_AGE_DAYS) : 7;
+
+const MONTH_NAMES = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+const MONTH_RE = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b\.?(?:\s+(\d{1,2})(?!\d)(?:\s*[-–]\s*\d{1,2}(?!\d))?)?(?:,?\s+(20\d{2}))?/gi;
+
+/**
+ * Staleness for Stage 0 candidates (pure; `now` injectable for tests).
+ *  - Dated item: stale if older than STAGE0_MAX_AGE_DAYS.
+ *  - Undated item: kept, UNLESS its title names a past month (e.g. "October 6-11",
+ *    "Openings and Closings September 2026") or its snippet has a past
+ *    "Month D" date. Bare "may" is only treated as a month when followed by a day number.
+ */
+export function isStaleStage0Item(
+  it: Pick<RawNewsItem, 'title' | 'snippet' | 'publishedDate'>,
+  now: Date = new Date()
+): boolean {
+  if (it.publishedDate) {
+    return now.getTime() - it.publishedDate.getTime() > STAGE0_MAX_AGE_DAYS * 86_400_000;
+  }
+  // Arizona local calendar (UTC-7, no DST) so an evening run isn't pushed into next month by UTC.
+  const az = new Date(now.getTime() - 7 * 3_600_000);
+  const curYear = az.getUTCFullYear();
+  const curMonth = az.getUTCMonth(); // 0-11
+  const pastMonthIn = (text: string, requireDay: boolean): boolean => {
+    for (const m of text.matchAll(MONTH_RE)) {
+      const name = m[1].toLowerCase();
+      const day = m[2];
+      if (name === 'may' && !day) continue;
+      if (requireDay && !day) continue;
+      const mi = MONTH_NAMES.findIndex((n) => n.startsWith(name.slice(0, 3)));
+      if (mi < 0) continue;
+      const year = m[3] ? Number(m[3]) : curYear;
+      if (year < curYear || (year === curYear && mi < curMonth)) return true;
+    }
+    return false;
+  };
+  return pastMonthIn(it.title ?? '', false) || pastMonthIn(it.snippet ?? '', true);
+}
+
 /** Keep newest `max` items by `publishedDate`; undated items sort last. Mirrors capSlotPoolByRecency in newsApiSync.ts. */
 function capStage0PoolByRecency(items: RawNewsItem[], max: number): RawNewsItem[] {
   if (items.length <= max) return items;
@@ -1755,8 +1795,18 @@ export async function runStage0Discovery(): Promise<{
   // only 4 reserved slots in the first place — a different, real candidate
   // fills it instead. Logged distinctly so a future investigation can see
   // exactly how many were cut and why.
-  const all = rawAll.filter((it) => !isLowValueScheduleStub(it) && !isLowValueEventWidgetPage(it));
-  const lowValueStubExcludedCount = rawAll.length - all.length;
+  const notStub = rawAll.filter((it) => !isLowValueScheduleStub(it) && !isLowValueEventWidgetPage(it));
+  const lowValueStubExcludedCount = rawAll.length - notStub.length;
+  const stageNow = new Date();
+  const staleItems = notStub.filter((it) => isStaleStage0Item(it, stageNow));
+  const staleExcludedCount = staleItems.length;
+  const all = notStub.filter((it) => !isStaleStage0Item(it, stageNow));
+  if (staleExcludedCount > 0) {
+    console.log(
+      `[topic-discovery] Excluded ${staleExcludedCount} stale item(s) (dated > ${STAGE0_MAX_AGE_DAYS}d old, or undated with a past-month title/date): ` +
+        staleItems.slice(0, 15).map((it) => `"${it.title.slice(0, 70)}"`).join(' | ')
+    );
+  }
   if (lowValueStubExcludedCount > 0) {
     console.log(
       `[topic-discovery] Excluded ${lowValueStubExcludedCount} low-value item(s) before dedupe — schedule-stub domain match: ${[...LOW_VALUE_STUB_DOMAINS].join(', ')}; events-widget path match: ${Object.entries(LOW_VALUE_EVENT_WIDGET_PATH_PREFIXES).map(([h, ps]) => `${h}${ps.join('|')}`).join(', ')}.`
@@ -1805,7 +1855,7 @@ export async function runStage0Discovery(): Promise<{
       `${usage.brightDataCaptchas} CAPTCHA response(s)/${usage.brightDataCaptchaRetrySuccesses} cleared on retry, ` +
       `SerpAPI fallback: ${usage.serpApi.calls} calls/${usage.serpApi.served} served/${usage.serpApi.errors} errors), ` +
       `${usage.errors} unrecoverable query error(s) (both providers failed), ` +
-      `${rawAll.length} raw → ${lowValueStubExcludedCount} stub-excluded → ${all.length} eligible → ${exactDeduped.length} exact-deduped → ${nearDeduped.length} near-deduped (${nearDuplicateMerges.length} merged) → ${capped.length} capped (max ${STAGE1_CANDIDATE_CAP}, reserved-cannabis=${reservedCannabisItems.length}, reserved-lifestyle=${reservedLifestyleItems.length}, reserved-sports=${reservedSportsItems.length}, reserved-health-wellness=${reservedHealthWellnessItems.length}, general=${generalCapped.length})`
+      `${rawAll.length} raw → ${lowValueStubExcludedCount} stub-excluded → ${staleExcludedCount} stale-excluded → ${all.length} eligible → ${exactDeduped.length} exact-deduped → ${nearDeduped.length} near-deduped (${nearDuplicateMerges.length} merged) → ${capped.length} capped (max ${STAGE1_CANDIDATE_CAP}, reserved-cannabis=${reservedCannabisItems.length}, reserved-lifestyle=${reservedLifestyleItems.length}, reserved-sports=${reservedSportsItems.length}, reserved-health-wellness=${reservedHealthWellnessItems.length}, general=${generalCapped.length})`
   );
   if (usage.errors > 0 && usage.errors === STAGE0_QUERIES.length) {
     console.warn(
