@@ -860,7 +860,15 @@ class BrightDataCaptchaError extends Error {
   }
 }
 
-const BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS = 15_000;
+/**
+ * CAPTCHA retry schedule. Bright Data recommends waiting at least 15s; a single
+ * retry only cleared ~40% of CAPTCHAs in practice (2026-11-30: 8 of 20), so
+ * retry up to 3 times with growing waits plus a little jitter so retries don't
+ * land in lockstep. CAPTCHA responses are unbilled, so extra attempts cost
+ * time, not money.
+ */
+const BRIGHTDATA_CAPTCHA_RETRY_DELAYS_MS = [15_000, 25_000, 40_000];
+const BRIGHTDATA_CAPTCHA_RETRY_JITTER_MS = 5_000;
 
 async function fetchBrightDataNewsForQuery(
   q: Stage0Query,
@@ -906,6 +914,15 @@ async function fetchBrightDataNewsForQuery(
   }
   if (typeof data.status_code === 'number' && data.status_code !== 200) {
     const brdError = data.headers?.['x-brd-error'];
+    // A second CAPTCHA shape (2026-11-30): inner 502 with
+    // x-brd-error "captcha or protection page found" and NO
+    // x-brd-error-code=captcha header. It used to fall through as a generic
+    // error, skipping the CAPTCHA retry entirely and going straight to the
+    // fallback provider (5 queries lost this way in one run, incl. the only
+    // Cardinals query). Same cause, same unbilled/retryable treatment.
+    if (typeof brdError === 'string' && /captcha|protection page/i.test(brdError)) {
+      throw new BrightDataCaptchaError(q.query);
+    }
     throw new Error(`Bright Data inner status ${data.status_code}${brdError ? `: ${brdError}` : ''}`);
   }
 
@@ -953,19 +970,35 @@ async function fetchStage0NewsForQuery(
     } catch (e) {
       if (!(e instanceof BrightDataCaptchaError)) throw e;
       usage.brightDataCaptchas += 1;
-      console.warn(
-        `[topic-discovery] Bright Data CAPTCHA for "${q.query}" — retrying in ${BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS / 1000}s`
-      );
-      await new Promise((resolve) => setTimeout(resolve, BRIGHTDATA_CAPTCHA_RETRY_DELAY_MS));
-      try {
-        items = await fetchBrightDataNewsForQuery(q, usage);
-      } catch (retryErr) {
-        if (retryErr instanceof BrightDataCaptchaError) usage.brightDataCaptchas += 1;
+      let cleared: RawNewsItem[] | undefined;
+      let lastErr: unknown = e;
+      for (let attempt = 0; attempt < BRIGHTDATA_CAPTCHA_RETRY_DELAYS_MS.length; attempt++) {
+        const delayMs =
+          BRIGHTDATA_CAPTCHA_RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * BRIGHTDATA_CAPTCHA_RETRY_JITTER_MS);
         console.warn(
-          `[topic-discovery] Bright Data CAPTCHA retry failed for "${q.query}": ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+          `[topic-discovery] Bright Data CAPTCHA for "${q.query}" — retry ${attempt + 1}/${BRIGHTDATA_CAPTCHA_RETRY_DELAYS_MS.length} in ${Math.round(delayMs / 1000)}s`
         );
-        throw retryErr;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        try {
+          cleared = await fetchBrightDataNewsForQuery(q, usage);
+          break;
+        } catch (retryErr) {
+          lastErr = retryErr;
+          if (retryErr instanceof BrightDataCaptchaError) {
+            usage.brightDataCaptchas += 1;
+            continue; // still CAPTCHA'd — try again if attempts remain
+          }
+          // A different (non-CAPTCHA) failure: retrying won't help, stop here.
+          break;
+        }
       }
+      if (!cleared) {
+        console.warn(
+          `[topic-discovery] Bright Data CAPTCHA retries exhausted for "${q.query}": ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
+        );
+        throw lastErr;
+      }
+      items = cleared;
       usage.brightDataCaptchaRetrySuccesses += 1;
       console.log(`[topic-discovery] Bright Data CAPTCHA retry succeeded for "${q.query}" (${items.length} result(s))`);
     }

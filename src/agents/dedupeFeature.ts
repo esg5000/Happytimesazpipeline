@@ -113,6 +113,17 @@ export function normalizeSourceUrl(raw: string): string | undefined {
     const u = new URL(raw);
     const host = u.hostname.toLowerCase().replace(/^www\./, '');
     const path = u.pathname.replace(/\/+$/, '');
+    // Google click-tracking redirects (e.g. google.com/goto?url=<opaque token>)
+    // carry their ENTIRE identity in the query string, which this function
+    // strips. Without this guard every such link collapses to the single key
+    // "google.com/goto", so ONE published post stored with a redirect URL made
+    // every later redirect-URL candidate look like an already-published
+    // duplicate (2026-11-30: the large majority of 53 skipped topics were this collision). A redirect
+    // URL isn't a stable article identity, so return undefined ("can't
+    // normalize — never a guess") and let the entity-key dedupe decide instead.
+    if (host === 'google.com' && /^\/(goto|url|news\/articles)(\/|$)/.test(path)) {
+      return undefined;
+    }
     return `${host}${path}`;
   } catch {
     return undefined;
